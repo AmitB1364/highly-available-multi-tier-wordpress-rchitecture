@@ -1,0 +1,727 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Multi-tier VPC across 2 Availability Zones with Public, App, and Database subnets, IGW, and redundant NAT Gateways.
+
+Parameters:
+    TargetRegion:
+        Type: String
+        Default: us-east-1
+        Description: AWS Region to deploy the VPC
+
+    VpcCIDR:
+        Type: String
+        Default: 10.0.0.0/16
+        Description: CIDR block for the VPC
+
+    AvailabilityZone1:
+        Type: AWS::EC2::AvailabilityZone::Name
+        Description: First Availability Zone for the VPC
+
+    AvailabilityZone2:
+        Type: AWS::EC2::AvailabilityZone::Name
+        Description: Second Availability Zone for the VPC
+
+    DBName:
+        Type: String
+        Default: wordpressdb
+        Description: MySQL database name
+
+    DBUsername:
+        Type: String
+        Default: admin
+        Description: Master username for the RDS MySQL database
+
+    LatestAmiID:
+        Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+        Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+        Description: Automatically fetches the latest Amazon Linux 2023 AMI ID for the active Region
+
+    DomainName:
+        Type: String
+        Description: Custom domain name for the WordPress site (e.g., blog.example.com)
+
+    CertificateArn:
+        Type: String
+        Description: ACM Certificate ARN in us-east-1 for HTTPS on ALB and CloudFront
+        AllowedPattern: '^arn:aws:acm:us-east-1:[0-9]{12}:certificate/[a-zA-Z0-9-]+$'
+        ConstraintDescription: Must be a valid ACM Certificate ARN in us-east-1.
+
+Rules:
+    VerifyRegion:
+      Assertions:
+          - Assert: !Equals [!Ref "AWS::Region", !Ref TargetRegion]
+            AssertDescription: "The active AWS Region does not match the TargetRegion parameter. Please switch to the correct region and try again."
+
+Resources:
+    # ==========================================
+    # STEP 1: VPC & Subnets
+    # ==========================================
+    HorseVPC:
+        Type: AWS::EC2::VPC
+        Properties:
+            CidrBlock: !Ref VpcCIDR
+            EnableDnsSupport: true
+            EnableDnsHostnames: true
+            Tags:
+              - Key: Name
+                Value: HorseVPC
+
+    # Create AZ1 Subnets
+    PublicSubnet1:
+        Type: AWS::EC2::Subnet
+        Properties:
+            VpcId: !Ref HorseVPC
+            CidrBlock: 10.0.1.0/24
+            AvailabilityZone: !Ref AvailabilityZone1
+            MapPublicIpOnLaunch: true
+            Tags:
+              - Key: Name
+                Value: PublicSubnet1-AZ1
+
+    AppSubnet1:
+        Type: AWS::EC2::Subnet
+        Properties:
+            VpcId: !Ref HorseVPC
+            CidrBlock: 10.0.2.0/24
+            AvailabilityZone: !Ref AvailabilityZone1
+            Tags:
+              - Key: Name
+                Value: AppSubnet-AZ1
+
+    DatabaseSubnet1:
+        Type: AWS::EC2::Subnet
+        Properties:
+            VpcId: !Ref HorseVPC
+            CidrBlock: 10.0.3.0/24
+            AvailabilityZone: !Ref AvailabilityZone1
+            Tags:
+              - Key: Name
+                Value: DatabaseSubnet-AZ1
+
+    # Create AZ2 Subnets
+    PublicSubnet2:
+        Type: AWS::EC2::Subnet
+        Properties:
+            VpcId: !Ref HorseVPC
+            CidrBlock: 10.0.4.0/24
+            AvailabilityZone: !Ref AvailabilityZone2
+            MapPublicIpOnLaunch: true
+            Tags:
+              - Key: Name
+                Value: PublicSubnet2-AZ2
+
+    AppSubnet2:
+        Type: AWS::EC2::Subnet
+        Properties:
+            VpcId: !Ref HorseVPC
+            CidrBlock: 10.0.5.0/24
+            AvailabilityZone: !Ref AvailabilityZone2
+            Tags:
+              - Key: Name
+                Value: AppSubnet-AZ2
+
+    DatabaseSubnet2:
+        Type: AWS::EC2::Subnet
+        Properties:
+            VpcId: !Ref HorseVPC
+            CidrBlock: 10.0.6.0/24
+            AvailabilityZone: !Ref AvailabilityZone2
+            Tags:
+              - Key: Name
+                Value: DatabaseSubnet-AZ2
+
+    # ==========================================
+    # STEP 2: Internet Gateway, NAT & Routing
+    # ==========================================
+    HorseIGW:
+        Type: AWS::EC2::InternetGateway
+        Properties:
+            Tags:
+              - Key: Name
+                Value: HorseIGW
+
+    AttachIGW:
+        Type: AWS::EC2::VPCGatewayAttachment
+        Properties:
+            VpcId: !Ref HorseVPC
+            InternetGatewayId: !Ref HorseIGW
+
+    # Elastic IPs & NAT Gateways (1 per AZ)
+    NatEIP1v2:
+        Type: AWS::EC2::EIP
+        DependsOn: AttachIGW
+        Properties:
+            Domain: vpc
+
+    NatGateway1:
+        Type: AWS::EC2::NatGateway
+        Properties:
+            AllocationId: !GetAtt NatEIP1v2.AllocationId
+            SubnetId: !Ref PublicSubnet1
+            Tags:
+              - Key: Name
+                Value: NatGateway-AZ1
+
+    NatEIP2v2:
+        Type: AWS::EC2::EIP
+        DependsOn: AttachIGW
+        Properties:
+            Domain: vpc
+
+    NatGateway2:
+        Type: AWS::EC2::NatGateway
+        Properties:
+            AllocationId: !GetAtt NatEIP2v2.AllocationId
+            SubnetId: !Ref PublicSubnet2
+            Tags:
+                - Key: Name
+                  Value: NatGateway-AZ2
+
+    # Public Route Table & Associations
+    PublicRouteTable:
+        Type: AWS::EC2::RouteTable
+        Properties:
+            VpcId: !Ref HorseVPC
+            Tags:
+              - Key: Name
+                Value: PublicRouteTable
+
+    PublicDefaultRoute:
+        Type: AWS::EC2::Route
+        DependsOn: AttachIGW
+        Properties:
+            RouteTableId: !Ref PublicRouteTable
+            DestinationCidrBlock: 0.0.0.0/0
+            GatewayId: !Ref HorseIGW
+
+    PublicSubnet1RouteTableAssociation:
+        Type: AWS::EC2::SubnetRouteTableAssociation
+        Properties:
+            SubnetId: !Ref PublicSubnet1
+            RouteTableId: !Ref PublicRouteTable
+
+    PublicSubnet2RouteTableAssociation:
+        Type: AWS::EC2::SubnetRouteTableAssociation
+        Properties:
+            SubnetId: !Ref PublicSubnet2
+            RouteTableId: !Ref PublicRouteTable
+
+    # Private Route Table AZ1 & Associations
+    PrivateRouteTableAZ1:
+        Type: AWS::EC2::RouteTable
+        Properties:
+            VpcId: !Ref HorseVPC
+            Tags:
+              - Key: Name
+                Value: PrivateRouteTable-AZ1
+
+    PrivateDefaultRouteAZ1:
+        Type: AWS::EC2::Route
+        Properties:
+            RouteTableId: !Ref PrivateRouteTableAZ1
+            DestinationCidrBlock: 0.0.0.0/0
+            NatGatewayId: !Ref NatGateway1
+
+    AppSubnet1RTAAssociation:
+        Type: AWS::EC2::SubnetRouteTableAssociation
+        Properties:
+            SubnetId: !Ref AppSubnet1
+            RouteTableId: !Ref PrivateRouteTableAZ1
+
+    DatabaseSubnet1RTAAssociation:
+        Type: AWS::EC2::SubnetRouteTableAssociation
+        Properties:
+            SubnetId: !Ref DatabaseSubnet1
+            RouteTableId: !Ref PrivateRouteTableAZ1
+
+    # Private Route Table AZ2 & Associations
+    PrivateRouteTableAZ2:
+        Type: AWS::EC2::RouteTable
+        Properties:
+            VpcId: !Ref HorseVPC
+            Tags:
+              - Key: Name
+                Value: PrivateRouteTable-AZ2
+
+    PrivateDefaultRouteAZ2:
+        Type: AWS::EC2::Route
+        Properties:
+            RouteTableId: !Ref PrivateRouteTableAZ2
+            DestinationCidrBlock: 0.0.0.0/0
+            NatGatewayId: !Ref NatGateway2
+
+    AppSubnet2RTAAssociation:
+        Type: AWS::EC2::SubnetRouteTableAssociation
+        Properties:
+            SubnetId: !Ref AppSubnet2
+            RouteTableId: !Ref PrivateRouteTableAZ2
+
+    DatabaseSubnet2RTAAssociation:
+        Type: AWS::EC2::SubnetRouteTableAssociation
+        Properties:
+            SubnetId: !Ref DatabaseSubnet2
+            RouteTableId: !Ref PrivateRouteTableAZ2
+
+    # ==========================================
+    # STEP 3: Chained Security Groups
+    # ==========================================
+    ALBSecurityGroup:
+        Type: AWS::EC2::SecurityGroup
+        Properties:
+            GroupDescription: Allow public HTTP and HTTPS traffic to the Application Load Balancer
+            VpcId: !Ref HorseVPC
+            SecurityGroupIngress:
+                - IpProtocol: tcp
+                  FromPort: 80
+                  ToPort: 80
+                  CidrIp: 0.0.0.0/0
+                - IpProtocol: tcp
+                  FromPort: 443
+                  ToPort: 443
+                  CidrIp: 0.0.0.0/0
+            Tags:
+                - Key: Name
+                  Value: Horse-ALB-SG
+
+    AppSecurityGroup:
+        Type: AWS::EC2::SecurityGroup
+        Properties:
+            GroupDescription: Allow HTTP traffic only from the ALB Security Group
+            VpcId: !Ref HorseVPC
+            SecurityGroupIngress:
+                - IpProtocol: tcp
+                  FromPort: 80
+                  ToPort: 80
+                  SourceSecurityGroupId: !Ref ALBSecurityGroup
+            Tags:
+                - Key: Name
+                  Value: Horse-App-SG
+
+    EFSSecurityGroup:
+        Type: AWS::EC2::SecurityGroup
+        Properties:
+            GroupDescription: Allow NFS traffic only from the App Server Security Group
+            VpcId: !Ref HorseVPC
+            SecurityGroupIngress:
+                - IpProtocol: tcp
+                  FromPort: 2049
+                  ToPort: 2049
+                  SourceSecurityGroupId: !Ref AppSecurityGroup
+            Tags:
+                - Key: Name
+                  Value: Horse-EFS-SG
+
+    DBSecurityGroup:
+        Type: AWS::EC2::SecurityGroup
+        Properties:
+            GroupDescription: Allow MySQL traffic only from the App Server Security Group
+            VpcId: !Ref HorseVPC
+            SecurityGroupIngress:
+                - IpProtocol: tcp
+                  FromPort: 3306
+                  ToPort: 3306
+                  SourceSecurityGroupId: !Ref AppSecurityGroup
+            Tags:
+                - Key: Name
+                  Value: Horse-DB-SG
+
+    # ==========================================
+    # STEP 4: EFS Shared Storage & RDS MySQL
+    # ==========================================
+    WordPressEFS:
+        Type: AWS::EFS::FileSystem
+        Properties:
+            Encrypted: true
+            PerformanceMode: generalPurpose
+            FileSystemTags:
+                - Key: Name
+                  Value: Horse-WordPress-EFS
+
+    EFSMountTarget1:
+        Type: AWS::EFS::MountTarget
+        Properties:
+            FileSystemId: !Ref WordPressEFS
+            SubnetId: !Ref AppSubnet1
+            SecurityGroups:
+                - !Ref EFSSecurityGroup
+
+    EFSMountTarget2:
+        Type: AWS::EFS::MountTarget
+        Properties:
+            FileSystemId: !Ref WordPressEFS
+            SubnetId: !Ref AppSubnet2
+            SecurityGroups:
+                - !Ref EFSSecurityGroup
+
+    DBSubnetGroup:
+        Type: AWS::RDS::DBSubnetGroup
+        Properties:
+            DBSubnetGroupDescription: Private database subnets across 2 AZs for HorseVPC
+            SubnetIds:
+                - !Ref DatabaseSubnet1
+                - !Ref DatabaseSubnet2
+            Tags:
+                - Key: Name
+                  Value: Horse-DB-Subnet-Group
+
+    WordPressDB:
+        Type: AWS::RDS::DBInstance
+        DependsOn: WordPressDBSecret
+        Properties:
+            DBInstanceIdentifier: horse-wordpress-db
+            DBName: !Ref DBName
+            Engine: MySQL
+            EngineVersion: '8.0.46'
+            DBInstanceClass: db.t3.micro
+            AllocatedStorage: 20
+            StorageType: gp3
+            MasterUsername: !Ref DBUsername
+            MasterUserPassword: !Sub '{{resolve:secretsmanager:${WordPressDBSecret}:SecretString:password}}'
+            VPCSecurityGroups:
+                - !Ref DBSecurityGroup
+            DBSubnetGroupName: !Ref DBSubnetGroup
+            PubliclyAccessible: false
+            MultiAZ: false
+            BackupRetentionPeriod: 0
+            DeletionProtection: false
+            Tags:
+                - Key: Name
+                  Value: Horse-WordPress-DB
+
+    # ==========================================
+    # STEP 5: ALB, Launch Template & Auto Scaling
+    # ==========================================
+    WordPressALB:
+        Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+        Properties:
+            Name: Horse-WordPress-ALB
+            Scheme: internet-facing
+            Subnets:
+                - !Ref PublicSubnet1
+                - !Ref PublicSubnet2
+            SecurityGroups:
+                - !Ref ALBSecurityGroup
+            Tags:
+                - Key: Name
+                  Value: Horse-WordPress-ALB
+
+    WordPressTargetGroup:
+        Type: AWS::ElasticLoadBalancingV2::TargetGroup
+        Properties:
+            Name: Horse-WordPress-TG
+            Port: 80
+            Protocol: HTTP
+            VpcId: !Ref HorseVPC
+            TargetType: instance
+            HealthCheckPath: /
+            Matcher:
+                HttpCode: 200,301,302
+            Tags:
+                - Key: Name
+                  Value: Horse-WordPress-TG
+
+    ALBHTTPListener:
+        Type: AWS::ElasticLoadBalancingV2::Listener
+        Properties:
+            LoadBalancerArn: !Ref WordPressALB
+            Port: 80
+            Protocol: HTTP
+            DefaultActions:
+                - Type: forward
+                  TargetGroupArn: !Ref WordPressTargetGroup
+
+    EC2AppRole:
+        Type: AWS::IAM::Role
+        Properties:
+            AssumeRolePolicyDocument:
+                Version: '2012-10-17'
+                Statement:
+                    - Effect: Allow
+                      Principal:
+                          Service: ec2.amazonaws.com
+                      Action: sts:AssumeRole
+            ManagedPolicyArns:
+                - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+
+    Ec2InstanceProfile:
+        Type: AWS::IAM::InstanceProfile
+        Properties:
+            Roles:
+                - !Ref EC2AppRole
+
+    WordPressLaunchTemplate:
+        Type: AWS::EC2::LaunchTemplate
+        DependsOn:
+            - EFSMountTarget1
+            - EFSMountTarget2
+            - WordPressDB
+            - WordPressDBSecret
+        Properties:
+            LaunchTemplateName: Horse-WordPress-LT
+            LaunchTemplateData:
+                ImageId: !Ref LatestAmiID
+                InstanceType: t3.micro
+                SecurityGroupIds:
+                    - !Ref AppSecurityGroup
+                IamInstanceProfile:
+                    Arn: !GetAtt Ec2InstanceProfile.Arn
+                TagSpecifications:
+                    - ResourceType: instance
+                      Tags:
+                        - Key: Name
+                          Value: Horse-WordPress-App
+                UserData:
+                    Fn::Base64: !Sub |
+                        #!/bin/bash -xe
+                        dnf update -y
+                        dnf install -y httpd php php-mysqlnd php-gd php-xml php-mbstring amazon-efs-utils wget tar jq
+
+                        # Mount EFS to /var/www/html
+                        echo "${WordPressEFS}:/ /var/www/html efs _netdev,tls 0 0" >> /etc/fstab
+                        mount -a -t efs
+
+                        # Fetch DB password on EVERY instance boot and inject into PHP-FPM
+                        SECRET_JSON=$(aws secretsmanager get-secret-value \
+                        --secret-id ${WordPressDBSecret} \
+                        --region ${AWS::Region} \
+                        --query SecretString \
+                        --output text)
+                        DB_PASS=$(echo "$SECRET_JSON" | jq -r .password)
+                        sed -i '/env\[WORDPRESS_DB_PASSWORD\]/d' /etc/php-fpm.d/www.conf
+                        sed -i "/^\[www\]/a env[WORDPRESS_DB_PASSWORD] = \"$DB_PASS\"" /etc/php-fpm.d/www.conf
+
+                        # Install and configure WordPress only on first boot (when EFS is empty)
+                        if [ ! -f /var/www/html/wp-config.php ]; then
+                        cd /tmp
+                        wget -q https://wordpress.org/latest.tar.gz
+                        tar -xzf latest.tar.gz
+                        cp -r wordpress/* /var/www/html/
+                        cp /var/www/html/wp-config-sample.php /var/www/html/wp-config.php
+
+                        sed -i "s/database_name_here/${DBName}/g" /var/www/html/wp-config.php
+                        sed -i "s/username_here/${DBUsername}/g" /var/www/html/wp-config.php
+                        sed -i "s/'password_here'/getenv('WORDPRESS_DB_PASSWORD')/g" /var/www/html/wp-config.php
+                        sed -i "s/localhost/${WordPressDB.Endpoint.Address}/g" /var/www/html/wp-config.php
+
+                        sed -i "/That's all, stop editing/i if (isset(\$_SERVER['HTTP_X_FORWARDED_PROTO']) \&\& \$_SERVER['HTTP_X_FORWARDED_PROTO'] === 'https') { \$_SERVER['HTTPS'] = 'on'; }\ndefine('FORCE_SSL_ADMIN', true);\ndefine('WP_HOME', 'https://${DomainName}');\ndefine('WP_SITEURL', 'https://${DomainName}');" /var/www/html/wp-config.php
+
+                        chown -R apache:apache /var/www/html
+                        chmod -R 755 /var/www/html
+                        fi
+
+                        systemctl enable --now httpd php-fpm
+                        systemctl restart httpd php-fpm
+
+    WordPressASG:
+        Type: AWS::AutoScaling::AutoScalingGroup
+        Properties:
+            AutoScalingGroupName: Horse-WordPress-ASG
+            LaunchTemplate:
+                LaunchTemplateId: !Ref WordPressLaunchTemplate
+                Version: !GetAtt WordPressLaunchTemplate.LatestVersionNumber
+            MinSize: 2
+            MaxSize: 4
+            DesiredCapacity: 2
+            VPCZoneIdentifier:
+                - !Ref AppSubnet1
+                - !Ref AppSubnet2
+            TargetGroupARNs:
+                - !Ref WordPressTargetGroup
+            Tags:
+                - Key: Name
+                  Value: Horse-WordPress-App
+                  PropagateAtLaunch: true
+
+    # ==========================================
+    # STEP 6: Enable ACM HTTPS for the ALB
+    # ==========================================
+    ALBHTTPSIngress:
+        Type: AWS::EC2::SecurityGroupIngress
+        Properties:
+            GroupId: !Ref ALBSecurityGroup
+            IpProtocol: tcp
+            FromPort: 443
+            ToPort: 443
+            CidrIp: 0.0.0.0/0
+
+    WordPressALBHTTPSListener:
+        Type: AWS::ElasticLoadBalancingV2::Listener
+        Properties:
+            LoadBalancerArn: !Ref WordPressALB
+            Port: 443
+            Protocol: HTTPS
+            Certificates:
+                - CertificateArn: !Ref CertificateArn
+            DefaultActions:
+                - Type: forward
+                  TargetGroupArn: !Ref WordPressTargetGroup
+
+    # ==========================================
+    # STEP 7: Encrypted RDS Password in Secrets Manager
+    # ==========================================
+    WordPressDBSecret:
+        Type: AWS::SecretsManager::Secret
+        Properties:
+            Name: Horse-WordPress-DB-Secret
+            Description: Encrypted RDS MySQL password for WordPress database
+            GenerateSecretString:
+                SecretStringTemplate: !Sub '{"username": "${DBUsername}"}'
+                GenerateStringKey: "password"
+                PasswordLength: 16
+                ExcludeCharacters: '"@/\\'
+
+    EC2SecretManagerPolicy:
+        Type: AWS::IAM::Policy
+        Properties:
+            PolicyName: HorseWordPressReadDBSecret
+            Roles:
+                - !Ref EC2AppRole
+            PolicyDocument:
+                Version: '2012-10-17'
+                Statement:
+                    - Effect: Allow
+                      Action:
+                          - secretsmanager:GetSecretValue
+                      Resource: !Ref WordPressDBSecret
+
+    # ==========================================
+    # STEP 8: Amazon CloudFront CDN in Front of ALB
+    # ==========================================
+    WordPressCloudFront:
+        Type: AWS::CloudFront::Distribution
+        DependsOn:
+            - WordPressALBHTTPSListener
+        Properties:
+            DistributionConfig:
+                Enabled: true
+                Comment: CloudFront CDN for Horse WordPress ALB
+                HttpVersion: http2and3
+                Aliases:
+                    - !Ref DomainName
+                ViewerCertificate:
+                    AcmCertificateArn: !Ref CertificateArn
+                    SslSupportMethod: sni-only
+                    MinimumProtocolVersion: TLSv1.2_2021
+                Origins:
+                    - Id: HorseWordPressALBOrigin
+                      DomainName: !GetAtt WordPressALB.DNSName
+                      CustomOriginConfig:
+                         HTTPPort: 80
+                         HTTPSPort: 443
+                         OriginProtocolPolicy: https-only
+                         OriginSSLProtocols:
+                             - TLSv1.2
+                DefaultCacheBehavior:
+                    TargetOriginId: HorseWordPressALBOrigin
+                    ViewerProtocolPolicy: redirect-to-https
+                    AllowedMethods:
+                        - GET
+                        - HEAD
+                        - OPTIONS
+                        - PUT
+                        - POST
+                        - PATCH
+                        - DELETE
+                    CachedMethods:
+                        - GET
+                        - HEAD
+                    Compress: true
+                    # Managed-CachingDisabled (dynamic WordPress pages & wp-admin)
+                    CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+                    # Managed-AllViewer (forwards Host header, cookies, and query strings to ALB)
+                    OriginRequestPolicyId: 216adef6-5c7f-47e4-b989-5492eafa07d3
+                CacheBehaviors:
+                    - PathPattern: /wp-content/*
+                      TargetOriginId: HorseWordPressALBOrigin
+                      ViewerProtocolPolicy: redirect-to-https
+                      AllowedMethods:
+                        - GET
+                        - HEAD
+                      CachedMethods:
+                        - GET
+                        - HEAD
+                      Compress: true
+                      # Managed-CachingOptimized
+                      CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+                    - PathPattern: /wp-includes/*
+                      TargetOriginId: HorseWordPressALBOrigin
+                      ViewerProtocolPolicy: redirect-to-https
+                      AllowedMethods:
+                          - GET
+                          - HEAD
+                      CachedMethods:
+                          - GET
+                          - HEAD
+                      Compress: true
+                      # Managed-CachingOptimized
+                      CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+
+Outputs:
+        TargetRegion:
+            Description: The AWS Region where the VPC was deployed
+            Value: !Ref TargetRegion
+        HorseVPCId:
+            Description: The ID of the deployed VPC
+            Value: !Ref HorseVPC
+        PublicSubnet1Id:
+            Description: The ID of the first public subnet
+            Value: !Ref PublicSubnet1
+        PublicSubnet2Id:
+            Description: The ID of the second public subnet
+            Value: !Ref PublicSubnet2
+        AppSubnet1Id:
+            Description: The ID of the first application subnet
+            Value: !Ref AppSubnet1
+        AppSubnet2Id:
+            Description: The ID of the second application subnet
+            Value: !Ref AppSubnet2
+        DatabaseSubnet1Id:
+            Description: The ID of the first database subnet
+            Value: !Ref DatabaseSubnet1
+        DatabaseSubnet2Id:
+            Description: The ID of the second database subnet
+            Value: !Ref DatabaseSubnet2
+        InternetGatewayId:
+            Description: The ID of the Internet Gateway
+            Value: !Ref HorseIGW
+        NatGateway1Id:
+            Description: The ID of the first NAT Gateway
+            Value: !Ref NatGateway1
+        NatGateway2Id:
+            Description: The ID of the second NAT Gateway
+            Value: !Ref NatGateway2
+        ALBSecurityGroup:
+            Description: Allow public HTTP and HTTPS traffic to the Application Load Balancer
+            Value: !Ref ALBSecurityGroup
+        AppSecurityGroup:
+            Description: Allow HTTP traffic only from the ALB Security Group
+            Value: !Ref AppSecurityGroup
+        EFSSecurityGroup:
+            Description: Allow NFS traffic only from the App Server Security Group
+            Value: !Ref EFSSecurityGroup
+        DBSecurityGroup:
+            Description: Allow MySQL traffic only from the App Server Security Group
+            Value: !Ref DBSecurityGroup
+        EFSFileSystemId:
+            Description: File System ID for Amazon EFS
+            Value: !Ref WordPressEFS
+        RDSEndpointAddress:
+            Description: Connection endpoint for the RDS MySQL database
+            Value: !GetAtt WordPressDB.Endpoint.Address
+        WordPressURL:
+            Description: Public HTTP URL for your WordPress Application Load Balancer
+            Value: !Sub "http://${WordPressALB.DNSName}"
+        WordPressHTTPSURL:
+            Description: Public HTTPS URL for your WordPress Application Load Balancer
+            Value: !Sub "https://${WordPressALB.DNSName}"
+        ALBTargetGroupARN:
+            Description: The ARN of the Application Load Balancer Target Group
+            Value: !Ref WordPressTargetGroup
+        VPCId:
+            Description: The ID of the deployed VPC
+            Value: !Ref HorseVPC
+        CloudFrontDistributionId:
+            Description: ID of the CloudFront distribution
+            Value: !Ref WordPressCloudFront
+        CloudFrontDomainName:
+            Description: CloudFront domain name to point your custom domain DNS record to
+            Value: !GetAtt WordPressCloudFront.DomainName
