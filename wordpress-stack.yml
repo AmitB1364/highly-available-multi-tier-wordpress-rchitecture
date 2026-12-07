@@ -374,6 +374,7 @@ Resources:
             DBInstanceClass: db.t3.micro
             AllocatedStorage: 20
             StorageType: gp3
+            AvailabilityZone: !Ref AvailabilityZone1
             MasterUsername: !Ref DBUsername
             MasterUserPassword: !Sub '{{resolve:secretsmanager:${WordPressDBSecret}:SecretString:password}}'
             VPCSecurityGroups:
@@ -381,11 +382,25 @@ Resources:
             DBSubnetGroupName: !Ref DBSubnetGroup
             PubliclyAccessible: false
             MultiAZ: false
-            BackupRetentionPeriod: 0
+            BackupRetentionPeriod: 1
             DeletionProtection: false
             Tags:
                 - Key: Name
                   Value: Horse-WordPress-DB
+
+    WordPressReadReplica:
+        Type: AWS::RDS::DBInstance
+        Properties:
+            DBInstanceIdentifier: horse-wordpress-db-read-AZ2
+            SourceDBInstanceIdentifier: !Ref WordPressDB
+            DBInstanceClass: db.t3.micro
+            AvailabilityZone: !Ref AvailabilityZone2
+            VPCSecurityGroups:
+                - !Ref DBSecurityGroup
+            PubliclyAccessible: false
+            Tags:
+                - Key: Name
+                  Value: Horse-WordPress-DB-Read-Replica
 
     # ==========================================
     # STEP 5: ALB, Launch Template & Auto Scaling
@@ -725,3 +740,6 @@ Outputs:
         CloudFrontDomainName:
             Description: CloudFront domain name to point your custom domain DNS record to
             Value: !GetAtt WordPressCloudFront.DomainName
+        RDSReadReplicaEndpointAddress:
+            Description: Read-only connection endpoint for the RDS MySQL Read Replica in AZ2
+            Value: !GetAtt WordPressReadReplica.Endpoint.Address
